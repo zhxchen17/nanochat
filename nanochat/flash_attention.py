@@ -30,6 +30,20 @@ def _load_flash_attention_3():
         # Ada (sm89), Blackwell (sm100) need SDPA fallback until FA3 is recompiled
         if major != 9:
             return None
+        # Prefer a locally-installed flash_attn_interface package. This is the
+        # robust path for a custom-built torch (e.g. 2.13 + cu129) where the Hub
+        # kernel ships no matching build variant. It also needs no network/proxy.
+        try:
+            import flash_attn_interface
+            # Ensure this is Flash Attention *3* (Hopper), not FA2 or an impostor.
+            # The FA3 interface is backed by the `flash_attn_3` package (it runs
+            # `import flash_attn_3._C` to register the flash_attn_3 op namespace);
+            # FA2 ships `flash_attn` / `flash_attn_2_cuda` and has no `flash_attn_3`.
+            import flash_attn_3  # noqa: F401  (raises if this isn't really v3)
+            return flash_attn_interface
+        except Exception:
+            pass
+        # Fall back to fetching the prebuilt kernel from the HF Hub (upstream default).
         import os
         os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
         from kernels import get_kernel
