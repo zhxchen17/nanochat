@@ -30,7 +30,10 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
     where text_batch is a list of document strings, indices track position for resumption,
     and epoch counts how many times we've cycled through the dataset (starts at 1).
     """
-    ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
+    # DDP is canceled
+    # _, ddp_rank, _, ddp_world_size = get_dist_info()
+    ddp_world_size = 1
+    ddp_rank = 0
 
     warn_on_legacy = ddp_rank == 0 and split == "train" # rank 0 on train split will warn on legacy
     parquet_paths = list_parquet_files(warn_on_legacy=warn_on_legacy)

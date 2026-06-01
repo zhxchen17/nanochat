@@ -305,7 +305,7 @@ class DistMuonAdamW(torch.optim.Optimizer):
 
     Design Goals:
     - Overlap communication with computation (async ops)
-    - Minimize memory by sharding optimizer states across ranks (ZeRO-2 style)
+    - Minimize memory by sharding optimizer states across ranks (ZeRO-1 style)
     - Batch small tensors into single comm ops where possible
 
     Communication Pattern (3-phase async):
@@ -323,7 +323,7 @@ class DistMuonAdamW(torch.optim.Optimizer):
             - Wait for all gathers to complete
             - Copy updated params back to original tensors (Muon only)
 
-    AdamW Communication (ZeRO-2 style):
+    AdamW Communication (ZeRO-1 style):
     - Small params (<1024 elements): all_reduce gradients, update full param on each rank.
       Optimizer state is replicated but these params are tiny (scalars, biases).
     - Large params: reduce_scatter gradients so each rank gets 1/N of the grad, update
@@ -407,21 +407,17 @@ class DistMuonAdamW(torch.optim.Optimizer):
 
         return dict(future=future, grad_chunk=grad_chunk, stacked_grads=stacked_grads, chunk_size=chunk_size)
 
-    def _compute_adamw(self, group: dict, info: dict, gather_list: list, rank: int, world_size: int) -> None:
+    def _compute_adamw(self, group: dict, gather_list: list, rank: int, world_size: int) -> None:
         """Wait for reduce, compute AdamW updates, launch gathers for large params."""
-        param_infos = info['param_infos']
+        # param_infos = info['param_infos']
         for p in group['params']:
-            pinfo = param_infos[p]
-            pinfo['future'].wait()
-            grad_slice = pinfo['grad_slice']
+            # pinfo = param_infos[p]
+            # pinfo['future'].wait()
+            grad_slice = p.grad  # pinfo['grad_slice']
             state = self.state[p]
 
             # For small params, operate on full param; for large, operate on slice
-            if pinfo['is_small']:
-                p_slice = p
-            else:
-                rank_size = p.shape[0] // world_size
-                p_slice = p[rank * rank_size:(rank + 1) * rank_size]
+            p_slice = p
 
             # State init
             if not state:
@@ -443,18 +439,15 @@ class DistMuonAdamW(torch.optim.Optimizer):
                 self._adamw_beta2_t, self._adamw_eps_t, self._adamw_wd_t,
             )
 
-            # Large params need all_gather
-            if not pinfo['is_small']:
-                future = dist.all_gather_into_tensor(p, p_slice, async_op=True).get_future()
-                gather_list.append(dict(future=future, params=None))
-
-    def _compute_muon(self, group: dict, info: dict, gather_list: list, rank: int) -> None:
+    def _compute_muon(self, group: dict, gather_list: list, rank: int) -> None:
         """Wait for reduce, compute Muon updates, launch gather."""
-        info['future'].wait()
+        # info['future'].wait()
         params = group['params']
-        chunk_size = info['chunk_size']
-        grad_chunk = info['grad_chunk']
+        chunk_size = len(params)
+        # chunk_size = info['chunk_size']
+        # grad_chunk = info['grad_chunk']
         p = params[0]
+        grad_chunk = torch.stack([p.grad for p in params])
         shape, device, dtype = p.shape, p.device, p.dtype
 
         # How many params does this rank own?
@@ -488,15 +481,17 @@ class DistMuonAdamW(torch.optim.Optimizer):
                 self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t, self._muon_beta2_t,
                 group["ns_steps"], red_dim,
             )
-            updated_params[:num_owned].copy_(stacked_owned)
+            for i in range(num_owned):
+                params[start_idx + i].copy_(stacked_owned[i])
+            # updated_params[:num_owned].copy_(stacked_owned)
 
-        if num_owned < chunk_size:
-            updated_params[num_owned:].zero_()
+        # if num_owned < chunk_size:
+        #     updated_params[num_owned:].zero_()
 
         # Reuse stacked_grads buffer for all_gather output
-        stacked_params = info["stacked_grads"]
-        future = dist.all_gather_into_tensor(stacked_params, updated_params, async_op=True).get_future()
-        gather_list.append(dict(future=future, stacked_params=stacked_params, params=params))
+        # stacked_params = info["stacked_grads"]
+        # future = dist.all_gather_into_tensor(stacked_params, updated_params, async_op=True).get_future()
+        # gather_list.append(dict(future=future, stacked_params=stacked_params, params=params))
 
     def _finish_gathers(self, gather_list: list) -> None:
         """Wait for all gathers and copy Muon params back."""
@@ -508,28 +503,18 @@ class DistMuonAdamW(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self):
-        rank = dist.get_rank()
-        world_size = dist.get_world_size()
-
-        # Phase 1: launch all async reduce ops
-        reduce_infos: list[dict] = []
-        for group in self.param_groups:
-            if group['kind'] == 'adamw':
-                reduce_infos.append(self._reduce_adamw(group, world_size))
-            elif group['kind'] == 'muon':
-                reduce_infos.append(self._reduce_muon(group, world_size))
-            else:
-                raise ValueError(f"Unknown optimizer kind: {group['kind']}")
+        # rank = dist.get_rank()
+        # world_size = dist.get_world_size()
+        rank = 0
+        world_size = 1
 
         # Phase 2: wait for reduces, compute updates, launch gathers
         gather_list: list[dict] = []
-        for group, info in zip(self.param_groups, reduce_infos):
+        for group in self.param_groups:
             if group['kind'] == 'adamw':
-                self._compute_adamw(group, info, gather_list, rank, world_size)
+                self._compute_adamw(group, gather_list, rank, world_size)
             elif group['kind'] == 'muon':
-                self._compute_muon(group, info, gather_list, rank)
+                self._compute_muon(group, gather_list, rank)
             else:
                 raise ValueError(f"Unknown optimizer kind: {group['kind']}")
-
-        # Phase 3: wait for gathers, copy back
-        self._finish_gathers(gather_list)
+        torch.distributed.barrier()
