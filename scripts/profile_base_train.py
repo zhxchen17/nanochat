@@ -61,7 +61,8 @@ def _upload_to_perfetto(local_path):
     except Exception:
         user = "unknown"
     remote_path = f"tree/{user}/{os.path.basename(local_path)}"
-    cmd = ["manifold", "put", local_path, f"{PERFETTO_BUCKET}/{remote_path}", "--threads", "20"]
+    # --overwrite: re-runs upload to the same path (default predicate refuses, -> 409/rc=49)
+    cmd = ["manifold", "put", local_path, f"{PERFETTO_BUCKET}/{remote_path}", "--threads", "20", "--overwrite"]
     try:
         ret = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180)
     except FileNotFoundError:
@@ -72,7 +73,9 @@ def _upload_to_perfetto(local_path):
         print("[profile] manifold put timed out (180s); skipping upload.", flush=True)
         return None
     if ret.returncode != 0:
-        print(f"[profile] manifold put failed (rc={ret.returncode}): {ret.stderr.strip()[:300]}", flush=True)
+        # manifold logs INFO banners first; the real error is at the tail of stdout/stderr
+        err = ((ret.stderr or "") + (ret.stdout or "")).strip()
+        print(f"[profile] manifold put failed (rc={ret.returncode}): ...{err[-500:]}", flush=True)
         return None
     return (f"https://www.internalfb.com/intern/kernelhub/perfetto/"
             f"?bucket={PERFETTO_BUCKET}&trace_path={remote_path}")
